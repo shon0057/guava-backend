@@ -86,19 +86,17 @@ async def lifespan(app: FastAPI):
       )
     except Exception as e:
       print(f"⚠️ 芭樂 .pkl 載入失敗，將啟用門檻備援模式: {e}")
-
-  # 載入小玉西瓜 4 維非監督式管線（優先讀取 V2 版）
-  for wm_path in WATERMELON_PIPELINE_PATHS:
-    if os.path.exists(wm_path):
-      try:
-        watermelon_pipeline = joblib.load(wm_path)
-        print(
-            f"✅ 小玉西瓜 4D K-Means 模型載入成功 [{wm_path}] (Silhouette:"
-            f" {watermelon_pipeline.get('silhouette_score', 'N/A')})"
-        )
-        break
-      except Exception as e:
-        print(f"⚠️ 小玉西瓜 {wm_path} 載入失敗: {e}")
+      
+# 載入小玉西瓜 4 維非監督式管線 (V2 CLAHE 去陰影版)
+  if os.path.exists(WATERMELON_PIPELINE_PATH):
+    try:
+      watermelon_pipeline = joblib.load(WATERMELON_PIPELINE_PATH)
+      print(
+          f"✅ 小玉西瓜 4D K-Means 模型載入成功 (Silhouette:"
+          f" {watermelon_pipeline.get('silhouette_score', 'N/A')})"
+      )
+    except Exception as e:
+      print(f"⚠️ 小玉西瓜 .pkl 載入失敗，將啟用門檻備援模式: {e}")
 
   yield
   print("🛑 伺服器關閉")
