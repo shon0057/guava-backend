@@ -9,7 +9,9 @@ import cv2
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+import joblib
 import numpy as np
+from sklearn.cluster import KMeans
 import torch
 from ultralytics import YOLO
 
@@ -18,12 +20,16 @@ os.environ["YOLO_CONFIG_DIR"] = "/tmp/Ultralytics"
 
 MODEL_PATH = "best.pt"
 CONFIG_PATH = "model_config.json"
+GUAVA_PIPELINE_PATH = "guava_kmeans_pipeline.pkl"
+WATERMELON_PIPELINE_PATHS = "watermelon_kmeans_pipeline_V2.pkl"
 UPLOAD_DIR = "static/uploads"
 BASE_URL = "https://guava-backend-ekg3.onrender.com"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 yolo_model = None
 model_config = {}
+guava_pipeline = None
+watermelon_pipeline = None
 
 
 # 輔助函式：延遲載入 YOLO 模型（避免 Render 啟動時 Port 綁定超時）
@@ -51,7 +57,7 @@ def cleanup_old_images(max_keep: int = 20):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-  global model_config
+  global model_config, guava_pipeline, watermelon_pipeline
 
   # 全域強制極簡模式：關閉梯度追蹤與單執行緒，降低模型記憶體腳印
   torch.set_grad_enabled(False)
@@ -65,10 +71,34 @@ async def lifespan(app: FastAPI):
     )
   else:
     model_config = {
-        "version": "2.0.0-default",
+        "version": "3.0.0-unsupervised-ml",
         "guava": {"threshold_1_to_2": 28.01, "threshold_2_to_3": 22.51},
         "watermelon": {"score_1_to_2": 13.5, "score_2_to_3": 9.5},
     }
+
+  # 載入芭樂 6 維非監督式管線
+  if os.path.exists(GUAVA_PIPELINE_PATH):
+    try:
+      guava_pipeline = joblib.load(GUAVA_PIPELINE_PATH)
+      print(
+          f"✅ 芭樂 6D K-Means 模型載入成功 (Silhouette:"
+          f" {guava_pipeline.get('silhouette_score', 'N/A')})"
+      )
+    except Exception as e:
+      print(f"⚠️ 芭樂 .pkl 載入失敗，將啟用門檻備援模式: {e}")
+
+  # 載入小玉西瓜 4 維非監督式管線（優先讀取 V2 版）
+  for wm_path in WATERMELON_PIPELINE_PATHS:
+    if os.path.exists(wm_path):
+      try:
+        watermelon_pipeline = joblib.load(wm_path)
+        print(
+            f"✅ 小玉西瓜 4D K-Means 模型載入成功 [{wm_path}] (Silhouette:"
+            f" {watermelon_pipeline.get('silhouette_score', 'N/A')})"
+        )
+        break
+      except Exception as e:
+        print(f"⚠️ 小玉西瓜 {wm_path} 載入失敗: {e}")
 
   yield
   print("🛑 伺服器關閉")
@@ -76,8 +106,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Multi-Fruit AI Quality Assessment API",
-    description="芭樂與小玉西瓜全自動品質分級後端服務",
-    version="2.0.0-multi-fruit",
+    description="芭樂與小玉西瓜多維度非監督式品質分級後端服務",
+    version="3.0.0-unsupervised-ml",
     lifespan=lifespan,
 )
 
@@ -92,7 +122,7 @@ app.add_middleware(
 
 
 # ==========================================
-# 演算法模組 A：芭樂質地分析 (中心 ROI + 灰階標準差)
+# 演算法模組 A：芭樂質地與色澤分析 (動態內縮 20% ROI + 6D 非監督式 K-Means)
 # ==========================================
 def analyze_guava(
     img_resized: np.ndarray,
@@ -102,56 +132,106 @@ def analyze_guava(
 ) -> dict:
   h, w = img_resized.shape[:2]
   x1, y1, x2, y2 = box_coords
-  cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+  box_w, box_h = x2 - x1, y2 - y1
 
-  ymin, ymax = max(0, cy - 125), min(h, cy + 125)
-  xmin, xmax = max(0, cx - 125), min(w, cx + 125)
+  # 1. 依 YOLO 框寬高動態內縮 20%，與訓練管線 100% 對齊
+  pad_x, pad_y = int(box_w * 0.20), int(box_h * 0.20)
+  xmin, ymin = max(0, x1 + pad_x), max(0, y1 + pad_y)
+  xmax, ymax = min(w, x2 - pad_x), min(h, y2 - pad_y)
 
-  crop_img = img_resized[ymin:ymax, xmin:xmax].copy()
+  if xmax <= xmin or ymax <= ymin:
+    xmin, ymin, xmax, ymax = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+
+  # 畫出紅色分析區域框
   cv2.rectangle(annotated_img, (xmin, ymin), (xmax, ymax), (0, 0, 255), 2)
 
-  if crop_img.shape[0] != 250 or crop_img.shape[1] != 250:
-    crop_img = cv2.resize(crop_img, (250, 250))
+  crop_img = img_resized[ymin:ymax, xmin:xmax].copy()
+  crop_img = cv2.resize(crop_img, (250, 250), interpolation=cv2.INTER_AREA)
 
+  # 2. 萃取 6 維物理與色彩特徵
   gray = cv2.cvtColor(crop_img, cv2.COLOR_BGR2GRAY)
-  del crop_img
   fruit_mask = gray > 15
-
   if np.sum(fruit_mask) > 0:
-    score = float(np.std(gray[fruit_mask]))
+    texture_std = float(np.std(gray[fruit_mask]))
   else:
-    score = float(np.std(gray))
+    texture_std = float(np.std(gray))
 
-  del gray, fruit_mask
+  laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+  edges = cv2.Canny(gray, 50, 150)
+  edge_density = float(np.sum(edges > 0) / edges.size * 100.0)
+
+  hsv = cv2.cvtColor(crop_img, cv2.COLOR_BGR2HSV)
+  lab = cv2.cvtColor(crop_img, cv2.COLOR_BGR2Lab)
+  hsv_h_mean = float(np.mean(hsv[:, :, 0]))
+  hsv_s_mean = float(np.mean(hsv[:, :, 1]))
+  lab_a_mean = float(np.mean(lab[:, :, 1]))
+
+  del crop_img, gray, fruit_mask, edges, hsv, lab
   gc.collect()
 
-  t12 = cfg.get("threshold_1_to_2", 28.01)
-  t23 = cfg.get("threshold_2_to_3", 22.51)
-
-  if score >= t12:
-    group, quality, desc = (
-        1,
-        "Excellent",
-        "果皮凹凸顆粒明顯飽滿 (特級脆口)",
-    )
-  elif score >= t23:
-    group, quality, desc = 2, "Good", "果皮紋理適中 (優選品質)"
+  # 3. 優先使用 6 維非監督式 K-Means 管線推論
+  if guava_pipeline is not None:
+    features = np.array([[
+        texture_std,
+        laplacian_var,
+        edge_density,
+        hsv_h_mean,
+        hsv_s_mean,
+        lab_a_mean,
+    ]])
+    features_scaled = guava_pipeline["scaler"].transform(features)
+    raw_cluster = int(guava_pipeline["kmeans"].predict(features_scaled)[0])
+    group = int(guava_pipeline["cluster_to_group"][raw_cluster])
+    score = round(laplacian_var, 2)
   else:
-    group, quality, desc = 3, "Smooth", "果皮表面較平滑 (標準品質)"
+    # 防呆備援：若無 .pkl 則退回傳統單維度門檻
+    t12 = cfg.get("threshold_1_to_2", 28.01)
+    t23 = cfg.get("threshold_2_to_3", 22.51)
+    score = round(texture_std, 2)
+    if texture_std >= t12:
+      group = 1
+    elif texture_std >= t23:
+      group = 2
+    else:
+      group = 3
+
+  # 4. 整體品質與農業特徵對應說明（不涉及未實測甜度）
+  if group == 1:
+    quality, desc = (
+        "Excellent",
+        "果皮顆粒凹凸立體且色澤柔和翠綠 (特級脆口品質)",
+    )
+  elif group == 2:
+    quality, desc = (
+        "Good",
+        "果皮微轉熟黃且紋理適中 (熟成風味品質)",
+    )
+  else:
+    quality, desc = (
+        "Standard",
+        "果皮表面較平滑且色澤偏深青綠 (標準清爽品質)",
+    )
 
   return {
       "fruit_type": "guava",
       "fruit_name_zh": "芭樂",
-      "score": round(score, 2),
+      "score": score,
       "group": group,
       "quality": quality,
       "description": desc,
-      "metrics": {"texture_std": round(score, 2)},
+      "metrics": {
+          "texture_std": round(texture_std, 2),
+          "laplacian_var": round(laplacian_var, 2),
+          "edge_density": round(edge_density, 2),
+          "hsv_h_mean": round(hsv_h_mean, 2),
+          "hsv_s_mean": round(hsv_s_mean, 2),
+          "lab_a_mean": round(lab_a_mean, 2),
+      },
   }
 
 
 # ==========================================
-# 演算法模組 B：小玉西瓜黑紋分析 (內縮 ROI + Lab K-Means 粗細與占比)
+# 演算法模組 B：小玉西瓜紋路與熟度分析 (動態內縮 15% ROI + CLAHE + 4D 非監督式 K-Means)
 # ==========================================
 def analyze_watermelon(
     img_resized: np.ndarray,
@@ -177,47 +257,59 @@ def analyze_watermelon(
   roi_raw = img_resized[ymin:ymax, xmin:xmax].copy()
   roi_h, roi_w = roi_raw.shape[:2]
 
-  # 統一縮放至 200x200 進行快速 K-Means，節省 Render 記憶體
-  roi_small = cv2.resize(roi_raw, (200, 200), interpolation=cv2.INTER_AREA)
+  # 統一縮放至 250x250，與訓練管線 V2 尺度 100% 一致
+  crop_img = cv2.resize(roi_raw, (250, 250), interpolation=cv2.INTER_AREA)
   del roi_raw
 
-  # 2. 轉換至 Lab 色彩空間並執行 K-Means (K=2: 深色黑紋 vs 淺綠底色)
-  lab_img = cv2.cvtColor(roi_small, cv2.COLOR_BGR2Lab)
-  del roi_small
-  pixel_values = lab_img[:, :, :2].reshape((-1, 2)).astype(np.float32)
+  # 2. 轉換至 Lab 色彩空間並套用 CLAHE 消除局部拍攝陰影
+  lab = cv2.cvtColor(crop_img, cv2.COLOR_BGR2Lab)
+  del crop_img
+  l_raw, a_chan, b_chan = cv2.split(lab)
 
-  criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0)
-  _, labels, centers = cv2.kmeans(
-      pixel_values, 2, None, criteria, 3, cv2.KMEANS_PP_CENTERS
+  clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+  l_eq = clahe.apply(l_raw)
+  lab_eq = cv2.merge([l_eq, a_chan, b_chan])
+
+  # 使用像素級 K-Means (K=2) 分離「深色黑紋」與「淺綠底色」
+  pixels = lab_eq.reshape((-1, 3)).astype(np.float32)
+  km_pixel = KMeans(n_clusters=2, n_init=5, random_state=42)
+  labels = km_pixel.fit_predict(pixels)
+  centers = km_pixel.cluster_centers_
+
+  dark_cluster = int(np.argmin(centers[:, 0]))
+  light_cluster = 1 - dark_cluster
+
+  stripe_mask = (labels == dark_cluster).reshape(250, 250).astype(np.uint8)
+  base_mask = labels == light_cluster
+
+  # 3. 萃取 4 維物理與成熟度特徵
+  dist_transform = cv2.distanceTransform(stripe_mask, cv2.DIST_L2, 5)
+  stripe_pixels = dist_transform[stripe_mask > 0]
+  stripe_width_px = (
+      float(np.mean(stripe_pixels) * 2.0) if len(stripe_pixels) > 0 else 0.0
   )
 
-  dark_idx = int(np.argmin(centers[:, 0]))
-  light_idx = 1 - dark_idx
-  stripe_mask = (labels.flatten() == dark_idx).reshape(200, 200).astype(
-      np.uint8
-  ) * 255
+  stripe_ratio_pct = float(np.sum(stripe_mask) / (250 * 250) * 100.0)
 
-  # 形態學開運算消除細小噪點
-  kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-  stripe_mask = cv2.morphologyEx(stripe_mask, cv2.MORPH_OPEN, kernel)
-
-  # 3. 計算黑紋特徵指標
-  stripe_ratio = float(np.sum(stripe_mask > 0) / stripe_mask.size * 100.0)
-
-  dist_transform = cv2.distanceTransform(stripe_mask, cv2.DIST_L2, 5)
-  scale_factor = ((roi_w / 200.0) + (roi_h / 200.0)) / 2.0
-  if np.sum(dist_transform > 0) > 0:
-    avg_width_px = float(
-        np.mean(dist_transform[dist_transform > 0]) * 2.0 * scale_factor
+  l_flat = l_raw.flatten()
+  if np.sum(base_mask) > 0 and np.sum(labels == dark_cluster) > 0:
+    contrast_diff = float(
+        np.mean(l_flat[base_mask]) - np.mean(l_flat[labels == dark_cluster])
     )
   else:
-    avg_width_px = 0.0
+    contrast_diff = 0.0
 
-  contrast_diff = float(abs(centers[light_idx][0] - centers[dark_idx][0]))
+  b_flat = b_chan.flatten()
+  lab_b_mean = (
+      float(np.mean(b_flat[base_mask]))
+      if np.sum(base_mask) > 0
+      else float(np.mean(b_flat))
+  )
 
-  # 4. 視覺化：把 K-means 抓出的黑紋輪廓描繪在回傳圖片上 (黃色細線)
+  # 4. 視覺化：把抓出的黑紋輪廓描繪在回傳圖片上 (黃色細線)
+  mask_vis = (stripe_mask * 255).astype(np.uint8)
   mask_restored = cv2.resize(
-      stripe_mask, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST
+      mask_vis, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST
   )
   contours, _ = cv2.findContours(
       mask_restored, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
@@ -227,49 +319,69 @@ def analyze_watermelon(
   )
 
   del (
-      lab_img,
-      pixel_values,
+      lab,
+      l_raw,
+      a_chan,
+      b_chan,
+      l_eq,
+      lab_eq,
+      pixels,
       labels,
       stripe_mask,
       dist_transform,
+      mask_vis,
       mask_restored,
   )
   gc.collect()
 
-  # 5. 甜度等級判定
-  t12 = cfg.get("score_1_to_2", 13.5)
-  t23 = cfg.get("score_2_to_3", 9.5)
-  if avg_width_px >= t12:
-    group, quality, desc = (
-        1,
-        "Extra Sweet",
-        f"黑紋粗壯清晰 (均寬 {avg_width_px:.1f}px)，預測特甜級 (≥12°Brix)",
+  # 5. 優先使用 4 維非監督式 K-Means 管線推論整體品質
+  if watermelon_pipeline is not None:
+    features = np.array(
+        [[stripe_width_px, stripe_ratio_pct, contrast_diff, lab_b_mean]]
     )
-  elif avg_width_px >= t23:
-    group, quality, desc = (
-        2,
-        "Sweet",
-        f"黑紋分佈均勻 (均寬 {avg_width_px:.1f}px)，預測優選甜度 (10~11.9°Brix)",
+    features_scaled = watermelon_pipeline["scaler"].transform(features)
+    raw_cluster = int(watermelon_pipeline["kmeans"].predict(features_scaled)[0])
+    group = int(watermelon_pipeline["cluster_to_group"][raw_cluster])
+  else:
+    # 防呆備援：若無 .pkl 則退回傳統單維度門檻
+    t12 = cfg.get("score_1_to_2", 13.5)
+    t23 = cfg.get("score_2_to_3", 9.5)
+    if stripe_width_px >= t12:
+      group = 1
+    elif stripe_width_px >= t23:
+      group = 2
+    else:
+      group = 3
+
+  # 6. 整體品質與紋路特徵對應說明（已移除未實測之甜度描述）
+  if group == 1:
+    quality, desc = (
+        "Premium",
+        f"黑紋粗大飽滿且分佈密集 (均寬 {stripe_width_px:.1f}px)，整體外觀品質特優",
+    )
+  elif group == 2:
+    quality, desc = (
+        "Fine",
+        f"黑紋清晰且底色轉黃熟成度佳 (均寬 {stripe_width_px:.1f}px)，整體外觀品質優良",
     )
   else:
-    group, quality, desc = (
-        3,
+    quality, desc = (
         "Standard",
-        f"黑紋較細窄 (均寬 {avg_width_px:.1f}px)，預測標準甜度 (<10°Brix)",
+        f"黑紋較細淺且對比度較平緩 (均寬 {stripe_width_px:.1f}px)，整體外觀品質標準",
     )
 
-  # ✅ 修正 1：return 必須對齊函式層級，不能縮排在 else 裡面
   return {
       "fruit_type": "watermelon",
       "fruit_name_zh": "小玉西瓜",
-      "score": round(avg_width_px, 2),
+      "score": round(stripe_width_px, 2),
       "group": group,
       "quality": quality,
       "description": desc,
       "metrics": {
-          "stripe_width_px": round(avg_width_px, 2),
-          "stripe_ratio_pct": round(stripe_ratio, 2),
+          "stripe_width_px": round(stripe_width_px, 2),
+          "stripe_ratio_pct": round(stripe_ratio_pct, 2),
           "contrast_diff": round(contrast_diff, 2),
+          "lab_b_mean": round(lab_b_mean, 2),
       },
   }
 
@@ -384,7 +496,6 @@ async def classify_fruit(file: UploadFile = File(...)):
       analysis_res["fruit_type"] = "unknown"
       analysis_res["fruit_name_zh"] = "未偵測到目標"
 
-    # ✅ 修正 2 & 3 & 4：移出 if not detected 區塊、補上 datetime.now() 與完整網址
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     unique_id = uuid.uuid4().hex[:8]
     save_filename = f"fruit_{timestamp}_{unique_id}.jpg"
@@ -427,13 +538,16 @@ async def classify_fruit(file: UploadFile = File(...)):
     raise HTTPException(
         status_code=500, detail=f"伺服器處理失敗: {str(e)}"
     )
-# ✅ 修正 5：移出 except 區塊，恢復頂層路由
+
+
 @app.get("/")
 def health_check():
   return {
       "status": "online",
-      "message": "芭樂 & 小玉西瓜雙果種 AI 分級後端服務運作中",
+      "message": "芭樂 & 小玉西瓜雙果種 AI 整體品質分級後端服務運作中",
       "model_file_exists": os.path.exists(MODEL_PATH),
+      "guava_pkl_loaded": guava_pipeline is not None,
+      "watermelon_pkl_loaded": watermelon_pipeline is not None,
       "model_loaded": yolo_model is not None,
       "current_config_version": model_config.get("version", "Unknown"),
   }
