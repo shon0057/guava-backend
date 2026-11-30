@@ -71,7 +71,7 @@ async def lifespan(app: FastAPI):
     )
   else:
     model_config = {
-        "version": "3.0.0-unsupervised-ml",
+        "version": "3.1.0-clahe-weighted-ml",
         "guava": {"threshold_1_to_2": 28.01, "threshold_2_to_3": 22.51},
         "watermelon": {"score_1_to_2": 13.5, "score_2_to_3": 9.5},
     }
@@ -86,8 +86,8 @@ async def lifespan(app: FastAPI):
       )
     except Exception as e:
       print(f"⚠️ 芭樂 .pkl 載入失敗，將啟用門檻備援模式: {e}")
-      
-# 載入小玉西瓜 4 維非監督式管線 (V2 CLAHE 去陰影版)
+
+  # 載入小玉西瓜 4 維非監督式管線 (V2 CLAHE 去陰影版)
   if os.path.exists(WATERMELON_PIPELINE_PATH):
     try:
       watermelon_pipeline = joblib.load(WATERMELON_PIPELINE_PATH)
@@ -105,7 +105,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Multi-Fruit AI Quality Assessment API",
     description="芭樂與小玉西瓜多維度非監督式品質分級後端服務",
-    version="3.0.0-unsupervised-ml",
+    version="3.1.0-clahe-weighted-ml",
     lifespan=lifespan,
 )
 
@@ -120,15 +120,15 @@ app.add_middleware(
 
 
 # ==========================================
-# 演算法模組 A：芭樂質地與色澤分析 (動態內縮 20% ROI + 6D 非監督式 K-Means)
+# 演算法模組 A：芭樂質地與色澤分析 (動態內縮 20% ROI + CLAHE + 加權 6D K-Means)
 # ==========================================
 def analyze_guava(
-    img_resized: np.ndarray,
+    img_work: np.ndarray,
     annotated_img: np.ndarray,
     box_coords: tuple,
     cfg: dict,
 ) -> dict:
-  h, w = img_resized.shape[:2]
+  h, w = img_work.shape[:2]
   x1, y1, x2, y2 = box_coords
   box_w, box_h = x2 - x1, y2 - y1
 
@@ -143,31 +143,35 @@ def analyze_guava(
   # 畫出紅色分析區域框
   cv2.rectangle(annotated_img, (xmin, ymin), (xmax, ymax), (0, 0, 255), 2)
 
-  crop_img = img_resized[ymin:ymax, xmin:xmax].copy()
+  crop_img = img_work[ymin:ymax, xmin:xmax].copy()
   crop_img = cv2.resize(crop_img, (250, 250), interpolation=cv2.INTER_AREA)
 
-  # 2. 萃取 6 維物理與色彩特徵
-  gray = cv2.cvtColor(crop_img, cv2.COLOR_BGR2GRAY)
-  fruit_mask = gray > 15
-  if np.sum(fruit_mask) > 0:
-    texture_std = float(np.std(gray[fruit_mask]))
-  else:
-    texture_std = float(np.std(gray))
+  # 2. 萃取 6 維物理與色彩特徵（加入 CLAHE 凸顯室內柔光下之顆粒陰影）
+  gray_raw = cv2.cvtColor(crop_img, cv2.COLOR_BGR2GRAY)
+  clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+  gray = clahe.apply(gray_raw)
 
-  laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+  fruit_mask = gray_raw > 15
+  if np.sum(fruit_mask) == 0:
+    fruit_mask = np.ones_like(gray, dtype=bool)
+
+  texture_std = float(np.std(gray[fruit_mask]))
+  laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F)[fruit_mask].var())
   edges = cv2.Canny(gray, 50, 150)
-  edge_density = float(np.sum(edges > 0) / edges.size * 100.0)
+  edge_density = float(
+      np.sum(edges[fruit_mask] > 0) / np.sum(fruit_mask) * 100.0
+  )
 
   hsv = cv2.cvtColor(crop_img, cv2.COLOR_BGR2HSV)
   lab = cv2.cvtColor(crop_img, cv2.COLOR_BGR2Lab)
-  hsv_h_mean = float(np.mean(hsv[:, :, 0]))
-  hsv_s_mean = float(np.mean(hsv[:, :, 1]))
-  lab_a_mean = float(np.mean(lab[:, :, 1]))
+  hsv_h_mean = float(np.mean(hsv[:, :, 0][fruit_mask]))
+  hsv_s_mean = float(np.mean(hsv[:, :, 1][fruit_mask]))
+  lab_a_mean = float(np.mean(lab[:, :, 1][fruit_mask]))
 
-  del crop_img, gray, fruit_mask, edges, hsv, lab
+  del crop_img, gray_raw, gray, fruit_mask, edges, hsv, lab
   gc.collect()
 
-  # 3. 優先使用 6 維非監督式 K-Means 管線推論
+  # 3. 優先使用 6 維加權非監督式 K-Means 管線推論
   if guava_pipeline is not None:
     features = np.array([[
         texture_std,
@@ -178,7 +182,11 @@ def analyze_guava(
         lab_a_mean,
     ]])
     features_scaled = guava_pipeline["scaler"].transform(features)
-    raw_cluster = int(guava_pipeline["kmeans"].predict(features_scaled)[0])
+    weights = guava_pipeline.get(
+        "feature_weights", np.array([1.8, 1.8, 1.8, 0.8, 0.8, 0.8])
+    )
+    features_weighted = features_scaled * weights
+    raw_cluster = int(guava_pipeline["kmeans"].predict(features_weighted)[0])
     group = int(guava_pipeline["cluster_to_group"][raw_cluster])
     score = round(laplacian_var, 2)
   else:
@@ -193,7 +201,7 @@ def analyze_guava(
     else:
       group = 3
 
-  # 4. 整體品質與農業特徵對應說明（不涉及未實測甜度）
+  # 4. 整體品質與農業特徵對應說明
   if group == 1:
     quality, desc = (
         "Excellent",
@@ -232,12 +240,12 @@ def analyze_guava(
 # 演算法模組 B：小玉西瓜紋路與熟度分析 (動態內縮 15% ROI + CLAHE + 4D 非監督式 K-Means)
 # ==========================================
 def analyze_watermelon(
-    img_resized: np.ndarray,
+    img_work: np.ndarray,
     annotated_img: np.ndarray,
     box_coords: tuple,
     cfg: dict,
 ) -> dict:
-  h, w = img_resized.shape[:2]
+  h, w = img_work.shape[:2]
   x1, y1, x2, y2 = box_coords
   box_w, box_h = x2 - x1, y2 - y1
 
@@ -252,7 +260,7 @@ def analyze_watermelon(
   # 畫出藍色分析區域框
   cv2.rectangle(annotated_img, (xmin, ymin), (xmax, ymax), (255, 180, 0), 2)
 
-  roi_raw = img_resized[ymin:ymax, xmin:xmax].copy()
+  roi_raw = img_work[ymin:ymax, xmin:xmax].copy()
   roi_h, roi_w = roi_raw.shape[:2]
 
   # 統一縮放至 250x250，與訓練管線 V2 尺度 100% 一致
@@ -351,7 +359,7 @@ def analyze_watermelon(
     else:
       group = 3
 
-  # 6. 整體品質與紋路特徵對應說明（已移除未實測之甜度描述）
+  # 6. 整體品質與紋路特徵對應說明
   if group == 1:
     quality, desc = (
         "Premium",
@@ -399,23 +407,23 @@ async def classify_fruit(file: UploadFile = File(...)):
     if img_raw is None:
       raise HTTPException(status_code=400, detail="無效的圖片檔案")
 
-    # 第一時間縮放至寬度 640px
+    # 折衷安全解析度（最大寬度 1024px）＋ INTER_AREA 保留顆粒細節，並立即釋放原圖
     h_raw, w_raw = img_raw.shape[:2]
-    target_w = 640
-    target_h = int(h_raw * (640.0 / w_raw))
+    work_w = min(w_raw, 1024)
+    work_h = int(h_raw * (work_w / w_raw))
 
-    img_resized = cv2.resize(
-        img_raw, (target_w, target_h), interpolation=cv2.INTER_NEAREST
+    img_work = cv2.resize(
+        img_raw, (work_w, work_h), interpolation=cv2.INTER_AREA
     )
     del img_raw
     gc.collect()
 
-    h, w, _ = img_resized.shape
+    h, w, _ = img_work.shape
 
-    # YOLO 推論
+    # YOLO 推論（內部自動處理 640 縮放，回傳座標對應 1024px 的 img_work）
     with torch.inference_mode():
       results = model.predict(
-          source=img_resized,
+          source=img_work,
           imgsz=640,
           conf=0.45,
           max_det=1,
@@ -425,7 +433,7 @@ async def classify_fruit(file: UploadFile = File(...)):
       )
 
     detected = False
-    annotated_img = img_resized.copy()
+    annotated_img = img_work.copy()
     analysis_res = None
 
     if len(results) > 0 and len(results[0].boxes) > 0:
@@ -444,7 +452,7 @@ async def classify_fruit(file: UploadFile = File(...)):
           f"{fruit_type.upper()} {conf:.2f}",
           (x1, max(25, y1 - 10)),
           cv2.FONT_HERSHEY_SIMPLEX,
-          0.8,
+          0.9,
           box_color,
           2,
       )
@@ -452,14 +460,14 @@ async def classify_fruit(file: UploadFile = File(...)):
       # 自動分流至對應演算法
       if "watermelon" in fruit_type:
         analysis_res = analyze_watermelon(
-            img_resized,
+            img_work,
             annotated_img,
             (x1, y1, x2, y2),
             model_config.get("watermelon", {}),
         )
       else:
         analysis_res = analyze_guava(
-            img_resized,
+            img_work,
             annotated_img,
             (x1, y1, x2, y2),
             model_config.get("guava", {}),
@@ -475,18 +483,18 @@ async def classify_fruit(file: UploadFile = File(...)):
           "NO FRUIT DETECTED (Fallback Center)",
           (20, 40),
           cv2.FONT_HERSHEY_SIMPLEX,
-          0.75,
+          0.85,
           (0, 0, 255),
           2,
       )
       fallback_box = (
-          max(0, w // 2 - 125),
-          max(0, h // 2 - 125),
-          min(w, w // 2 + 125),
-          min(h, h // 2 + 125),
+          max(0, w // 2 - 150),
+          max(0, h // 2 - 150),
+          min(w, w // 2 + 150),
+          min(h, h // 2 + 150),
       )
       analysis_res = analyze_guava(
-          img_resized,
+          img_work,
           annotated_img,
           fallback_box,
           model_config.get("guava", {}),
@@ -494,17 +502,26 @@ async def classify_fruit(file: UploadFile = File(...)):
       analysis_res["fruit_type"] = "unknown"
       analysis_res["fruit_name_zh"] = "未偵測到目標"
 
+    # 存檔回傳前縮回 640px 寬度，加速手機端載入圖片並節省硬碟空間
+    if w > 640:
+      out_h = int(h * (640.0 / w))
+      output_img = cv2.resize(
+          annotated_img, (640, out_h), interpolation=cv2.INTER_AREA
+      )
+    else:
+      output_img = annotated_img
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     unique_id = uuid.uuid4().hex[:8]
     save_filename = f"fruit_{timestamp}_{unique_id}.jpg"
     save_path = os.path.join(UPLOAD_DIR, save_filename)
-    cv2.imwrite(save_path, annotated_img)
+    cv2.imwrite(save_path, output_img)
 
     # 順便覆蓋存一份固定除錯圖
-    cv2.imwrite(os.path.join(UPLOAD_DIR, "latest_guava.jpg"), annotated_img)
+    cv2.imwrite(os.path.join(UPLOAD_DIR, "latest_guava.jpg"), output_img)
 
     cleanup_old_images(max_keep=20)
-    del img_resized, annotated_img
+    del img_work, annotated_img, output_img
     gc.collect()
 
     image_public_url = f"{BASE_URL}/static/uploads/{save_filename}"
@@ -533,9 +550,7 @@ async def classify_fruit(file: UploadFile = File(...)):
 
   except Exception as e:
     gc.collect()
-    raise HTTPException(
-        status_code=500, detail=f"伺服器處理失敗: {str(e)}"
-    )
+    raise HTTPException(status_code=500, detail=f"伺服器處理失敗: {str(e)}")
 
 
 @app.get("/")
